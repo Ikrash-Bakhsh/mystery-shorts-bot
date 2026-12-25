@@ -27,7 +27,6 @@ VOICE = os.environ.get("TTS_VOICE", "en-US-AndrewNeural")
 # "private" is safest until your API project passes YouTube's audit.
 # Change to "public" later (set PRIVACY in the workflow file).
 PRIVACY = os.environ.get("PRIVACY", "private")
-SEGMENT_SECONDS = 5  # how long each stock clip is shown
 WORK = Path("work")
 TOPICS_FILE = Path("topics_done.json")
 MUSIC_DIR = Path("music")
@@ -62,16 +61,22 @@ Rules:
 - Pick a REAL, well-documented case. Do not invent facts, dates, names or statistics.
 - If unsure about a detail, leave it out. Never accuse real living people of crimes.
 - Plain text only: NO asterisks, markdown, bullet points, parentheses or emojis. Write years and numbers as spoken words (e.g. \"nineteen eighty-two\", not 1982).
-- Script: 110-130 words, spoken text only, short sentences, strong hook in the first sentence, ends with an open question.
+- Spoken text: 110-130 words in total, short sentences, strong hook in the first sentence, ends with an open question.
 - Do NOT reuse these topics: {json.dumps(done_topics[-150:])}
 
 Return ONLY valid JSON with exactly these keys:
 "topic": short topic name,
-"script": the spoken text,
+"scenes": list of 6-8 objects in spoken order. Each has "narration" (the next one or two sentences of the spoken text) and "search" (2-4 word English stock-footage search showing what that narration talks about, using concrete visible things such as "old sailing ship" or "man reading letter", never names of people or cases),
 "title": under 70 characters, curiosity-driven, no hashtags,
 "description": 2-3 sentences summarizing the video,
-"tags": list of 6-10 short tags,
-"visual_keywords": list of 6 simple English stock-footage search terms (e.g. "foggy forest", "old map", "stormy ocean")."""
+"tags": list of 6-10 short tags."""
+    # your own queue: topics.txt, one topic per line, used top to bottom
+    queue = Path("topics.txt")
+    lines = queue.read_text(encoding="utf-8-sig").splitlines() if queue.exists() else []
+    pending = [t.strip() for t in lines if t.strip() and t.strip() not in done_topics]
+    wanted = pending[0] if pending else None
+    if wanted:
+        prompt += f"\n\nThe video MUST be about this exact topic, even if a similar one is listed above: {wanted}"
     resp = None
     for model in (GEMINI_MODEL, "gemini-3.1-flash-lite", GEMINI_MODEL):
         for attempt in range(1, 4):
@@ -88,10 +93,12 @@ Return ONLY valid JSON with exactly these keys:
     raw = resp.text.strip()
     text = raw[raw.find("{"): raw.rfind("}") + 1]
     data = json.loads(text)
-    for key in ("topic", "script", "title", "description", "tags", "visual_keywords"):
+    for key in ("topic", "scenes", "title", "description", "tags"):
         if key not in data:
             raise ValueError(f"Gemini response missing '{key}'")
     data["title"] = data["title"][:95]
+    if wanted:
+        data["topic"] = wanted  # saved exactly, so it is not repeated
     return data
 
 
@@ -278,7 +285,6 @@ def search_clips(keyword, key):
     )
     r.raise_for_status()
     hits = [h for h in r.json().get("hits", []) if h.get("duration", 0) >= 4]
-    random.shuffle(hits)
     return hits
 
 
@@ -296,23 +302,50 @@ def download_clip(hit, dest):
     return False
 
 
-def get_footage(keywords, needed):
+def get_footage(searches):
+    """One clip for each scene, in the same order as the narration."""
     key = os.environ["PIXABAY_API_KEY"]
-    clips = []
-    for kw in list(keywords) + FALLBACK_KEYWORDS:
-        if len(clips) >= needed:
-            break
-        try:
-            for hit in search_clips(kw, key):
-                dest = WORK / f"raw_{len(clips)}.mp4"
-                if download_clip(hit, dest):
-                    clips.append(dest)
-                    break
-        except Exception as e:  # keep going with other keywords
-            log(f"Footage search failed for '{kw}': {e}")
-    if not clips:
-        raise RuntimeError("Could not download any footage from Pixabay")
+    clips, used = [], set()
+    for i, search in enumerate(searches):
+        dest = WORK / f"raw_{i}.mp4"
+        found = False
+        for kw in [search, " ".join(search.split()[-2:]), random.choice(FALLBACK_KEYWORDS)]:
+            try:
+                hits = [h for h in search_clips(kw, key) if h.get("id") not in used]
+                top = hits[:3]  # most relevant results, with a little variety
+                random.shuffle(top)
+                for hit in top:
+                    if download_clip(hit, dest):
+                        used.add(hit.get("id"))
+                        found = True
+                        break
+            except Exception as e:  # try the next keyword
+                log(f"Footage search failed for '{kw}': {type(e).__name__}")
+            if found:
+                log(f"Scene {i + 1}: '{kw}'")
+                break
+        if found:
+            clips.append(dest)
+        elif clips:
+            clips.append(clips[-1])
+        else:
+            raise RuntimeError("Could not download any footage from Pixabay")
     return clips
+
+
+def scene_durations(texts, words, total):
+    """How long each scene is on screen, following the voice's word timings."""
+    spoken = sum(len(w["text"]) for w in words)
+    wanted = sum(len(t) for t in texts)
+    cuts, seen, done, k = [0.0], 0, 0, 0
+    for t in texts[:-1]:
+        done += len(t)
+        while k < len(words) - 1 and (seen + len(words[k]["text"]) / 2) / spoken < done / wanted:
+            seen += len(words[k]["text"])
+            k += 1
+        cuts.append(max(words[k]["start"], cuts[-1] + 0.5))
+    cuts.append(max(total, cuts[-1] + 0.5))
+    return [b - a for a, b in zip(cuts, cuts[1:])]
 
 
 # ---------- 4b. eerie background sound ----------
@@ -353,14 +386,11 @@ def make_ambience(duration, path):
 
 
 # ---------- 5. render ----------
-def render(clips, voice_path, captions_path, out_path):
+def render(clips, durations, voice_path, captions_path, out_path):
     total = audio_duration(voice_path) + 0.6
-    n_segments = max(1, math.ceil(total / SEGMENT_SECONDS))
-    seg_len = total / n_segments
 
     segments = []
-    for i in range(n_segments):
-        src = clips[i % len(clips)]
+    for i, (src, seg_len) in enumerate(zip(clips, durations)):
         seg = WORK / f"seg_{i}.mp4"
         run([
             "ffmpeg", "-y", "-loglevel", "error",
@@ -437,7 +467,9 @@ def main():
     data = generate_script(done)
     log(f"Topic: {data['topic']} | Title: {data['title']}")
 
-    data["script"] = clean_script(data["script"])
+    scenes = [(clean_script(s["narration"]), s["search"]) for s in data["scenes"]]
+    scenes = [(text, search) for text, search in scenes if text]
+    data["script"] = " ".join(text for text, _ in scenes)
     data["title"] = re.sub(r"[*_#`]", "", data["title"]).strip()
     data["description"] = re.sub(r"[*_#`]", "", data["description"]).strip()
 
@@ -448,13 +480,13 @@ def main():
     captions_path = WORK / "captions.ass"
     make_captions(words, captions_path)
 
-    needed = min(6, max(3, math.ceil(audio_duration(voice_path) / SEGMENT_SECONDS)))
     log("Downloading footage...")
-    clips = get_footage(data["visual_keywords"], needed)
+    clips = get_footage([search for _, search in scenes])
+    durations = scene_durations([text for text, _ in scenes], words, audio_duration(voice_path) + 0.6)
 
     log("Rendering video...")
     out_path = WORK / "short.mp4"
-    render(clips, voice_path, captions_path, out_path)
+    render(clips, durations, voice_path, captions_path, out_path)
 
     log(f"Uploading to YouTube ({PRIVACY})...")
     video_id = upload(out_path, data)
