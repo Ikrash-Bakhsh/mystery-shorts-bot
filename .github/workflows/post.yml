@@ -2,7 +2,7 @@ name: Post Short
 
 on:
   schedule:
-    - cron: "0 14 * * *"   # every day at 14:00 UTC
+    - cron: "0 14,23 * * *"   # twice a day
   workflow_dispatch:        # lets you run it manually
 
 permissions:
