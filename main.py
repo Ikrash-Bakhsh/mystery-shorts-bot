@@ -77,25 +77,29 @@ Return ONLY valid JSON with exactly these keys:
     wanted = pending[0] if pending else None
     if wanted:
         prompt += f"\n\nThe video MUST be about this exact topic, even if a similar one is listed above: {wanted}"
-    resp = None
+    data = None
     for model in (GEMINI_MODEL, "gemini-3.1-flash-lite", GEMINI_MODEL):
         for attempt in range(1, 4):
             try:
-                resp = client.models.generate_content(model=model, contents=prompt)
+                resp = client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config={"response_mime_type": "application/json"},
+                )
+                raw = resp.text
+                found = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+                missing = [k for k in ("topic", "scenes", "title", "description", "tags") if k not in found]
+                if missing or not all("narration" in s and "search" in s for s in found["scenes"]):
+                    raise ValueError("incomplete response")
+                data = found
                 break
-            except Exception as e:
+            except Exception as e:  # server error or broken JSON: try again
                 log(f"Gemini {model} attempt {attempt} failed: {type(e).__name__}")
                 time.sleep(15 * attempt)
-        if resp is not None:
+        if data is not None:
             break
-    if resp is None:
+    if data is None:
         raise RuntimeError("Gemini unavailable after several retries")
-    raw = resp.text.strip()
-    text = raw[raw.find("{"): raw.rfind("}") + 1]
-    data = json.loads(text)
-    for key in ("topic", "scenes", "title", "description", "tags"):
-        if key not in data:
-            raise ValueError(f"Gemini response missing '{key}'")
     data["title"] = data["title"][:95]
     if wanted:
         data["topic"] = wanted  # saved exactly, so it is not repeated
